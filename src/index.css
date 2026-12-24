@@ -1,0 +1,136 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.theme-dark, .theme-dark *));
+
+@theme {
+  --font-display: "Playfair Display", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", "Noto Naskh Arabic", system-ui, -apple-system, sans-serif;
+  --font-urdu: "Noto Naskh Arabic", "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-obsidian: #080A0F;
+  --color-navy-950: #0B1A33;
+  --color-navy-900: #10182D;
+  --color-navy-800: #182342;
+  --color-royal-600: #1D4ED8;
+  --color-emerald-brand: #059669;
+  --color-gold-600: #A8821A;
+  --color-gold-500: #C59B27;
+  --color-gold-400: #D6AF37;
+  --color-gold-100: #FAF3DC;
+  --color-surface-light: #F4F6F9;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #0B1A33;
+    max-width: 100%;
+    overflow-x: clip;
+    overscroll-behavior-y: contain;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    background-color: #F4F6F9;
+    color: #0B1A33;
+    max-width: 100%;
+    min-height: 100dvh;
+    overflow-x: clip;
+    overscroll-behavior-y: contain;
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+  html.theme-dark body {
+    background-color: #0B1220;
+    color: #E2E8F0;
+  }
+  html.theme-dark main .bg-white {
+    background-color: #0F172A;
+    color: #E2E8F0;
+  }
+  html.theme-dark main .border-slate-200 {
+    border-color: #334155;
+  }
+  html[dir="rtl"] {
+    font-family: var(--font-urdu);
+  }
+  button,
+  a,
+  [role="button"] {
+    touch-action: manipulation;
+  }
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@media (display-mode: standalone) {
+  html,
+  body {
+    overscroll-behavior-y: none;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .print-receipt-root {
+    position: static !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    max-height: none !important;
+    overflow: visible !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+  .print-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+  .receipt-paper-58mm {
+    width: 58mm !important;
+    max-width: 58mm !important;
+    margin: 0 auto !important;
+    padding: 2mm !important;
+    font-size: 9px !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+  .receipt-paper-80mm {
+    width: 80mm !important;
+    max-width: 80mm !important;
+    margin: 0 auto !important;
+    padding: 3mm !important;
+    font-size: 10px !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+  .receipt-paper-a4 {
+    width: 100% !important;
+    max-width: 210mm !important;
+    margin: 0 auto !important;
+    padding: 8mm !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+  .receipt-paper-a5 {
+    width: 100% !important;
+    max-width: 148mm !important;
+    margin: 0 auto !important;
+    padding: 6mm !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+}
+

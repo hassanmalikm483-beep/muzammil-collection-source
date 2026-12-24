@@ -1,0 +1,1913 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Master Gate: Default deny all unless explicitly matched
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ── Tiered Identity Primitives ──
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isOwnerUid(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Primary Super Admin: Highest global authority, immune to demotion/suspension/deletion
+    function isPrimarySuperAdmin() {
+      return isAuthenticated() &&
+        ('email' in request.auth.token) &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'hassanmalikm483@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    // Secondary Super Admin: Active verified entry in super_admins/{uid} assigned solely by Primary Super Admin
+    function isActiveSecondarySuperAdmin() {
+      return isAuthenticated() &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true &&
+        exists(/databases/$(database)/documents/super_admins/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/super_admins/$(request.auth.uid)).data.role == 'super_admin' &&
+        get(/databases/$(database)/documents/super_admins/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function isSuperAdmin() {
+      return isPrimarySuperAdmin() || isActiveSecondarySuperAdmin();
+    }
+
+    function hasSuperAdminPerm(permKey) {
+      return isPrimarySuperAdmin() || (
+        isActiveSecondarySuperAdmin() && (
+          (
+            'adminPermissions' in get(/databases/$(database)/documents/super_admins/$(request.auth.uid)).data &&
+            get(/databases/$(database)/documents/super_admins/$(request.auth.uid)).data.adminPermissions[permKey] == true
+          ) || (
+            'permissions' in get(/databases/$(database)/documents/super_admins/$(request.auth.uid)).data &&
+            get(/databases/$(database)/documents/super_admins/$(request.auth.uid)).data.permissions[permKey] == true
+          )
+        )
+      );
+    }
+
+    function getShopDoc(shopId) {
+      return get(/databases/$(database)/documents/shops/$(shopId));
+    }
+
+    function isPlatformAutoSuspendEnabled() {
+      return !exists(/databases/$(database)/documents/platform_settings/subscription) ||
+        !('autoSuspendEnabled' in get(/databases/$(database)/documents/platform_settings/subscription).data) ||
+        get(/databases/$(database)/documents/platform_settings/subscription).data.autoSuspendEnabled == true;
+    }
+
+    function isShopSubscriptionActive(shopId) {
+      return getShopDoc(shopId).data.status == 'active' &&
+        (!('manuallyLocked' in getShopDoc(shopId).data) || getShopDoc(shopId).data.manuallyLocked != true) &&
+        (
+          !isPlatformAutoSuspendEnabled() ||
+          !('subscriptionExpiresAt' in getShopDoc(shopId).data) ||
+          request.time <= getShopDoc(shopId).data.subscriptionExpiresAt
+        );
+    }
+
+    function getMemberDoc(shopId) {
+      return get(/databases/$(database)/documents/shops/$(shopId)/members/$(request.auth.uid));
+    }
+
+    function memberExists(shopId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/shops/$(shopId)/members/$(request.auth.uid));
+    }
+
+    function isShopOwnerMemberRecord(shopId) {
+      return memberExists(shopId) &&
+        getMemberDoc(shopId).data.status == 'active' &&
+        getMemberDoc(shopId).data.role == 'owner';
+    }
+
+    function isActiveShopMember(shopId) {
+      return memberExists(shopId) &&
+        getMemberDoc(shopId).data.status == 'active' &&
+        isShopSubscriptionActive(shopId);
+    }
+
+    function isShopOwner(shopId) {
+      return isActiveShopMember(shopId) && getMemberDoc(shopId).data.role == 'owner';
+    }
+
+    function hasShopPerm(shopId, permKey) {
+      return isActiveShopMember(shopId) &&
+        getMemberDoc(shopId).data.permissions[permKey] == true;
+    }
+
+    // ── Common Validation Primitives ──
+    function nonEmptyStr(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function optStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function hasBilingualNotificationFields(data) {
+      return ('titleEn' in data) &&
+        ('titleUr' in data) &&
+        ('messageEn' in data) &&
+        ('messageUr' in data) &&
+        nonEmptyStr(data.titleEn, 240) &&
+        nonEmptyStr(data.titleUr, 360) &&
+        nonEmptyStr(data.messageEn, 1500) &&
+        nonEmptyStr(data.messageUr, 2200);
+    }
+
+    function validIsoDate(val) {
+      return val is string && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isNonNegNum(val) {
+      return (val is int || val is float) && val >= 0;
+    }
+
+    function hasSafeDefaultEmployeePerms(data) {
+      return data.maxDiscountPct == 0 &&
+        data.maxDiscountFixed == 0 &&
+        data.permissions.canViewProfit == false &&
+        data.permissions.canViewPurchasePrice == false &&
+        data.permissions.canManageStock == false &&
+        data.permissions.canDeleteProduct == false &&
+        data.permissions.canManageDiscounts == false &&
+        data.permissions.canManagePurchases == false &&
+        data.permissions.canProcessReturns == false &&
+        data.permissions.canManageExpenses == false &&
+        data.permissions.canViewReports == false &&
+        data.permissions.canManageCustomers == false;
+    }
+
+    // ── 1. Connectivity Probe & Sequential ID Counters & Verified Directory ──
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    match /platform_counters/{counterId} {
+      allow get: if isAuthenticated() && counterId == 'ids';
+      allow list: if isSuperAdmin();
+      allow create: if isAuthenticated() &&
+        counterId == 'ids' &&
+        request.resource.data.nextShopNum is int &&
+        request.resource.data.nextOwnerNum is int &&
+        request.resource.data.nextEmpNum is int &&
+        request.resource.data.nextShopNum >= 1001 &&
+        request.resource.data.nextOwnerNum >= 1001 &&
+        request.resource.data.nextEmpNum >= 10001;
+      allow update: if isAuthenticated() &&
+        counterId == 'ids' &&
+        request.resource.data.nextShopNum is int &&
+        request.resource.data.nextOwnerNum is int &&
+        request.resource.data.nextEmpNum is int &&
+        request.resource.data.nextShopNum >= resource.data.nextShopNum &&
+        request.resource.data.nextOwnerNum >= resource.data.nextOwnerNum &&
+        request.resource.data.nextEmpNum >= resource.data.nextEmpNum;
+      allow delete: if false;
+    }
+
+    match /shop_directory/{shopId} {
+      allow get, list: if true;
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.shopId == shopId &&
+        nonEmptyStr(request.resource.data.name, 120) &&
+        nonEmptyStr(request.resource.data.shopCode, 32) &&
+        !request.resource.data.keys().hasAny(['ownerWhatsApp', 'ownerPhone', 'ownerAlternativePhone'])
+      );
+      allow update: if isSuperAdmin() || (
+        isShopOwnerMemberRecord(shopId) &&
+        !request.resource.data.keys().hasAny(['ownerWhatsApp', 'ownerPhone', 'ownerAlternativePhone'])
+      );
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /shop_name_index/{nameKey} {
+      allow get: if true;
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        !exists(/databases/$(database)/documents/shop_name_index/$(nameKey)) &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        nonEmptyStr(request.resource.data.shopId, 64)
+      );
+      allow update, delete: if isPrimarySuperAdmin();
+    }
+
+    match /owner_phone_index/{phoneKey} {
+      allow get: if true;
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        !exists(/databases/$(database)/documents/owner_phone_index/$(phoneKey)) &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        nonEmptyStr(request.resource.data.shopId, 64)
+      );
+      allow update, delete: if isPrimarySuperAdmin();
+    }
+
+    match /shop_code_index/{shopCode} {
+      allow get: if true;
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        !exists(/databases/$(database)/documents/shop_code_index/$(shopCode)) &&
+        nonEmptyStr(request.resource.data.shopId, 64)
+      );
+      allow update, delete: if isPrimarySuperAdmin();
+    }
+
+    match /employee_code_index/{empCode} {
+      allow get: if isAuthenticated();
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        !exists(/databases/$(database)/documents/employee_code_index/$(empCode)) &&
+        nonEmptyStr(request.resource.data.shopId, 64)
+      );
+      allow update, delete: if isPrimarySuperAdmin();
+    }
+
+    match /login_lookup/{phoneKey} {
+      allow get: if true;
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        !exists(/databases/$(database)/documents/login_lookup/$(phoneKey)) &&
+        nonEmptyStr(request.resource.data.authEmail, 200)
+      );
+      allow update, delete: if isPrimarySuperAdmin() || (isAuthenticated() && resource.data.uid == request.auth.uid);
+    }
+
+    // ── 2. Super Admin Registry & Audit Trail (Primary-Exclusive Management) ──
+    match /super_admins/{uid} {
+      allow get: if isPrimarySuperAdmin() || (
+        isOwnerUid(uid) &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true
+      );
+      allow list: if isPrimarySuperAdmin();
+      allow create: if isPrimarySuperAdmin() &&
+        ('role' in request.resource.data) &&
+        request.resource.data.role == 'super_admin' &&
+        ('uid' in request.resource.data) &&
+        request.resource.data.uid == uid;
+      allow update: if isPrimarySuperAdmin() &&
+        ('role' in request.resource.data) &&
+        request.resource.data.role == 'super_admin' &&
+        ('uid' in request.resource.data) &&
+        request.resource.data.uid == uid &&
+        !(('adminTier' in resource.data) && resource.data.adminTier == 'primary' && (
+          !('status' in request.resource.data) || request.resource.data.status != 'active' ||
+          !('adminTier' in request.resource.data) || request.resource.data.adminTier != 'primary'
+        )) &&
+        !(('tier' in resource.data) && resource.data.tier == 'primary' && (
+          !('status' in request.resource.data) || request.resource.data.status != 'active' ||
+          !('tier' in request.resource.data) || request.resource.data.tier != 'primary'
+        ));
+      allow delete: if false;
+    }
+
+    match /super_admin_audit_logs/{logId} {
+      allow get, list: if hasSuperAdminPerm('canViewAuditLogs');
+      allow create: if isSuperAdmin() &&
+        request.resource.data.actorUid == request.auth.uid &&
+        nonEmptyStr(request.resource.data.action, 120);
+      allow update, delete: if false;
+    }
+
+    // ── 3. Cross-Shop Sales Index (Strictly Super Admin Readable Only) ──
+    match /platform_sales/{saleId} {
+      allow get, list: if hasSuperAdminPerm('canViewConsolidatedReports');
+      allow create: if isActiveShopMember(request.resource.data.shopId) &&
+        request.resource.data.id == saleId &&
+        (isShopOwner(request.resource.data.shopId) || request.resource.data.employeeUid == request.auth.uid) &&
+        isNonNegNum(request.resource.data.finalPayable) &&
+        validIsoDate(request.resource.data.txDate);
+      allow update: if isPrimarySuperAdmin() || isShopOwner(resource.data.shopId);
+      allow delete: if isPrimarySuperAdmin() || isShopOwner(resource.data.shopId);
+    }
+
+    // ── 4. User Directory ──
+    match /users/{uid} {
+      allow get: if isOwnerUid(uid) || hasSuperAdminPerm('canViewUsers') || hasSuperAdminPerm('canManageUsers');
+      allow list: if hasSuperAdminPerm('canViewUsers') || hasSuperAdminPerm('canManageUsers');
+      allow create: if isPrimarySuperAdmin() || (
+        hasSuperAdminPerm('canManageUsers') &&
+        request.resource.data.role != 'super_admin' &&
+        request.resource.data.uid == uid &&
+        nonEmptyStr(request.resource.data.name, 120) &&
+        nonEmptyStr(request.resource.data.email, 200)
+      ) || (
+        isOwnerUid(uid) &&
+        request.resource.data.uid == uid &&
+        nonEmptyStr(request.resource.data.name, 120) &&
+        nonEmptyStr(request.resource.data.email, 200) &&
+        (
+          (request.resource.data.role == 'owner' && request.resource.data.status == 'active') ||
+          (request.resource.data.role == 'customer' && request.resource.data.status == 'active') ||
+          (
+            request.resource.data.role == 'employee' &&
+            request.resource.data.status == 'pending_approval' &&
+            nonEmptyStr(request.resource.data.pendingShopId, 64) &&
+            nonEmptyStr(request.resource.data.pendingCode, 32)
+          ) ||
+          (
+            request.resource.data.role == 'super_admin' &&
+            request.resource.data.status == 'active' &&
+            isPrimarySuperAdmin()
+          )
+        )
+      ) || (
+        // Active Shop Owner directly adding a new employee strictly for THEIR OWN shop
+        request.resource.data.uid == uid &&
+        request.resource.data.role == 'employee' &&
+        request.resource.data.status == 'active' &&
+        nonEmptyStr(request.resource.data.name, 120) &&
+        nonEmptyStr(request.resource.data.email, 200) &&
+        nonEmptyStr(request.resource.data.shopId, 64) &&
+        isShopOwner(request.resource.data.shopId)
+      );
+      allow update: if isPrimarySuperAdmin() || (
+        // Secondary Super Admin with canManageUsers cannot modify any Super Admin account or promote to super_admin
+        hasSuperAdminPerm('canManageUsers') &&
+        resource.data.role != 'super_admin' &&
+        request.resource.data.role != 'super_admin' &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.status in ['active', 'inactive', 'suspended', 'removed', 'pending_approval', 'rejected']
+      ) || (
+        // Self update for active user profile timestamps OR re-submitting join request (cannot self-activate!)
+        isOwnerUid(uid) && (
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['uid', 'role', 'shopId', 'shopCode', 'shopName', 'status', 'createdAtUtc', 'pendingShopId', 'pendingShopName', 'pendingCode', 'ownerId', 'employeeCode', 'approvalStatus', 'accountType']) &&
+            optStr(request.resource.data.name, 120)
+          ) || (
+            // One-time legacy sequential ID backfill if missing
+            !('employeeCode' in resource.data) &&
+            !('ownerId' in resource.data) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['employeeCode', 'ownerId', 'shopCode', 'accountType', 'approvalStatus'])
+          ) || (
+            resource.data.role == 'employee' &&
+            resource.data.status in ['pending_approval', 'rejected'] &&
+            request.resource.data.role == 'employee' &&
+            request.resource.data.status == 'pending_approval' &&
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['uid', 'role', 'shopId', 'shopCode', 'shopName', 'createdAtUtc']) &&
+            nonEmptyStr(request.resource.data.pendingShopId, 64) &&
+            nonEmptyStr(request.resource.data.pendingCode, 32)
+          )
+        )
+      ) || (
+        // Shop Owner approving, deactivating, or removing an employee strictly belonging to THEIR shop
+        resource.data.role == 'employee' &&
+        request.resource.data.role == 'employee' &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.email == resource.data.email &&
+        nonEmptyStr(request.resource.data.shopId, 64) &&
+        isShopOwner(request.resource.data.shopId) &&
+        (
+          resource.data.shopId == request.resource.data.shopId ||
+          exists(/databases/$(database)/documents/shops/$(request.resource.data.shopId)/join_requests/$(uid))
+        ) &&
+        request.resource.data.status in ['active', 'inactive', 'suspended', 'rejected', 'removed']
+      );
+      allow delete: if isPrimarySuperAdmin();
+
+      match /notifications/{notifId} {
+        allow get, list: if isOwnerUid(uid) || isSuperAdmin();
+        allow create: if hasBilingualNotificationFields(request.resource.data) && (
+          isSuperAdmin() || (
+            isAuthenticated() &&
+            request.resource.data.uid == uid &&
+            nonEmptyStr(request.resource.data.shopId, 64) &&
+            (
+              isOwnerUid(uid) ||
+              isShopOwner(request.resource.data.shopId) ||
+              isActiveShopMember(request.resource.data.shopId) ||
+              (
+                request.resource.data.type == 'referral_registered' &&
+                request.resource.data.actorUid == request.auth.uid &&
+                exists(/databases/$(database)/documents/user_referrals/$(request.auth.uid)) &&
+                get(/databases/$(database)/documents/user_referrals/$(request.auth.uid)).data.referrerUid == uid
+              ) ||
+              (
+                'orderId' in request.resource.data &&
+                nonEmptyStr(request.resource.data.orderId, 80) &&
+                exists(/databases/$(database)/documents/marketplace_orders/$(request.resource.data.orderId)) &&
+                (
+                  get(/databases/$(database)/documents/marketplace_orders/$(request.resource.data.orderId)).data.customerUid == request.auth.uid ||
+                  isActiveShopMember(get(/databases/$(database)/documents/marketplace_orders/$(request.resource.data.orderId)).data.shopId)
+                )
+              )
+            )
+          )
+        );
+        allow update: if isSuperAdmin() || (
+          isOwnerUid(uid) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAtUtc']) &&
+          request.resource.data.read == true
+        );
+        allow delete: if isPrimarySuperAdmin();
+      }
+
+      match /preferences/{prefId} {
+        allow get, create, update: if (isOwnerUid(uid) && prefId == 'notifications') || isSuperAdmin();
+        allow list: if isSuperAdmin();
+        allow delete: if isPrimarySuperAdmin();
+      }
+    }
+
+    // ── 5. Unique Shop Connection Codes (Exact-code get only, NEVER listable) ──
+    match /invites/{inviteCode} {
+      allow get: if inviteCode.matches('^[A-Z0-9-]{6,32}$');
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.inviteCode == inviteCode &&
+        inviteCode.matches('^[A-Z0-9-]{6,32}$') &&
+        nonEmptyStr(request.resource.data.shopId, 64) &&
+        nonEmptyStr(request.resource.data.shopName, 120) &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.status == 'active' &&
+        (
+          isShopOwner(request.resource.data.shopId) ||
+          getAfter(/databases/$(database)/documents/shops/$(request.resource.data.shopId)).data.ownerUid == request.auth.uid
+        )
+      );
+      allow update: if isSuperAdmin() || (
+        isShopOwner(resource.data.shopId) &&
+        request.resource.data.shopId == resource.data.shopId &&
+        request.resource.data.inviteCode == resource.data.inviteCode
+      );
+      allow delete: if isPrimarySuperAdmin() || isShopOwner(resource.data.shopId);
+    }
+
+    // ── 6. Shops & Strictly Isolated Subcollections ──
+    match /shops/{shopId} {
+      allow get: if memberExists(shopId) || isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isPrimarySuperAdmin() || hasSuperAdminPerm('canManageUsers') || (
+        isAuthenticated() &&
+        request.resource.data.shopId == shopId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        nonEmptyStr(request.resource.data.name, 120) &&
+        nonEmptyStr(request.resource.data.shopCode, 32) &&
+        request.resource.data.status == 'active' &&
+        request.resource.data.subscriptionStatus == 'free_trial' &&
+        request.resource.data.manuallyLocked == false &&
+        request.resource.data.subscriptionPlanAmount >= 100 &&
+        request.resource.data.subscriptionPlanAmount <= 100000 &&
+        request.resource.data.subscriptionExpiresAt is timestamp &&
+        request.resource.data.subscriptionExpiresAt >= request.time + duration.value(1, 'd') &&
+        request.resource.data.subscriptionExpiresAt <= request.time + duration.value(91, 'd')
+      );
+      allow update: if isPrimarySuperAdmin() || (
+        // Permitted Secondary Super Admins can manage payments/suspensions/profiles, NEVER extra payment time fields!
+        (hasSuperAdminPerm('canManageUsers') || hasSuperAdminPerm('canManagePayments') || hasSuperAdminPerm('canSuspendShops')) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'extraTimeActive', 'extraTimeDaysGranted', 'extraTimeExpiresAtMs',
+          'extraTimeExpiresAtUtc', 'extraTimeGrantedAtUtc', 'extraTimeGrantedByUid', 'extraTimeReason'
+        ])
+      ) || (
+        isShopOwner(shopId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'shopId', 'shopCode', 'ownerUid', 'createdAtUtc', 'status',
+          'subscriptionStatus', 'subscriptionExpiresAt', 'subscriptionExpiresAtMs',
+          'subscriptionExpiresAtUtc', 'subscriptionCycleId', 'subscriptionPlanAmount',
+          'trialStartedAtUtc', 'manuallyLocked', 'manualLockReason',
+          'lastPaymentId', 'lastPaymentSubmittedAtUtc', 'lastSubscriptionApprovedAtUtc',
+          'extraTimeActive', 'extraTimeDaysGranted', 'extraTimeExpiresAtMs',
+          'extraTimeExpiresAtUtc', 'extraTimeGrantedAtUtc', 'extraTimeGrantedByUid', 'extraTimeReason',
+          'marketplaceApproved', 'marketplaceApprovalStatus', 'marketplaceVisible'
+        ])
+      ) || (
+        // Shop Owner submitting a Rs. 500 renewal payment request (cannot self-activate or change expiry)
+        isShopOwnerMemberRecord(shopId) &&
+        resource.data.status == 'active' &&
+        (!('manuallyLocked' in resource.data) || resource.data.manuallyLocked != true) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'subscriptionStatus', 'lastPaymentId', 'lastPaymentSubmittedAtUtc', 'updatedAtUtc'
+        ]) &&
+        request.resource.data.subscriptionStatus == 'payment_pending'
+      ) || (
+        // One-time safe initialization of 10-day free trial for legacy shops lacking expiry fields
+        isShopOwnerMemberRecord(shopId) &&
+        !('subscriptionExpiresAt' in resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'subscriptionStatus', 'subscriptionExpiresAt', 'subscriptionExpiresAtMs',
+          'subscriptionExpiresAtUtc', 'subscriptionCycleId', 'subscriptionPlanAmount',
+          'trialStartedAtUtc', 'manuallyLocked', 'updatedAtUtc'
+        ]) &&
+        request.resource.data.subscriptionStatus == 'free_trial' &&
+        request.resource.data.manuallyLocked == false &&
+        request.resource.data.subscriptionExpiresAt is timestamp &&
+        request.resource.data.subscriptionExpiresAt <= request.time + duration.value(11, 'd')
+      ) || (
+        // Original Shop Owner updating/verifying own WhatsApp & contact fields (even during lock/expiry, employees blocked)
+        isShopOwnerMemberRecord(shopId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'ownerName', 'name', 'normalizedShopName', 'ownerPhone', 'phone',
+          'ownerWhatsApp', 'ownerWhatsAppCountryCode', 'ownerCountryIso',
+          'ownerCountryName', 'ownerCountryFlag', 'ownerAlternativePhone',
+          'ownerWhatsAppVerified', 'ownerWhatsAppOtpVerified',
+          'ownerWhatsAppVerifiedAtUtc', 'ownerContactUpdatedAtUtc',
+          'defaultLanguage', 'updatedAtUtc'
+        ])
+      ) || (
+        // One-time safe backfill of sequential Shop ID / Owner ID for legacy shops
+        isShopOwnerMemberRecord(shopId) &&
+        (!('ownerId' in resource.data) || resource.data.ownerId == '' || !(resource.data.shopCode.matches('^MC-SHOP-.*'))) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'shopCode', 'ownerId', 'updatedAtUtc'
+        ]) &&
+        request.resource.data.shopCode.matches('^MC-SHOP-[0-9]+$') &&
+        request.resource.data.ownerId.matches('^MC-OWNER-[0-9]+$')
+      );
+      allow delete: if isPrimarySuperAdmin();
+
+      // Shop Members & Permissions (Owner & Super Admin control; removal updates status='removed' without wiping history)
+      match /members/{uid} {
+        allow get: if isOwnerUid(uid) || isShopOwner(shopId) || isSuperAdmin();
+        allow list: if isShopOwner(shopId) || isSuperAdmin();
+        allow create: if isPrimarySuperAdmin() || hasSuperAdminPerm('canManageUsers') || (
+          isAuthenticated() &&
+          request.resource.data.uid == uid &&
+          request.resource.data.shopId == shopId &&
+          nonEmptyStr(request.resource.data.name, 120) &&
+          request.resource.data.status == 'active' &&
+          (
+            // Case A: Shop creator creating own 'owner' member doc
+            (
+              isOwnerUid(uid) &&
+              request.resource.data.role == 'owner' &&
+              getAfter(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid == request.auth.uid
+            ) ||
+            // Case B: Shop Owner approving & connecting employee to THIS shop
+            (
+              isShopOwner(shopId) &&
+              request.resource.data.role == 'employee' &&
+              hasSafeDefaultEmployeePerms(request.resource.data)
+            )
+          )
+        );
+        allow update: if isPrimarySuperAdmin() || hasSuperAdminPerm('canManageUsers') || (
+          isShopOwner(shopId) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['uid', 'shopId', 'joinedAtUtc']) &&
+          request.resource.data.status in ['active', 'inactive', 'suspended', 'removed']
+        ) || (
+          isOwnerUid(uid) &&
+          resource.data.status == 'active' &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['uid', 'shopId', 'role', 'status', 'permissions', 'maxDiscountPct', 'maxDiscountFixed', 'invitedByCode', 'joinedAtUtc', 'removedAtUtc', 'removedByUid', 'removedByName'])
+        );
+        allow delete: if isSuperAdmin();
+      }
+
+      // Employee Joining Requests (Submitted via verified Shop Search/Code, reviewed by Shop Owner or Super Admin)
+      match /join_requests/{uid} {
+        allow get: if isOwnerUid(uid) || isShopOwner(shopId) || isSuperAdmin();
+        allow list: if isShopOwner(shopId) || isSuperAdmin();
+        allow create: if isSuperAdmin() || (
+          isOwnerUid(uid) &&
+          request.resource.data.uid == uid &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.status == 'pending' &&
+          nonEmptyStr(request.resource.data.name, 120) &&
+          nonEmptyStr(request.resource.data.email, 200) &&
+          nonEmptyStr(request.resource.data.connectionCode, 32) &&
+          (
+            (
+              exists(/databases/$(database)/documents/invites/$(request.resource.data.connectionCode)) &&
+              get(/databases/$(database)/documents/invites/$(request.resource.data.connectionCode)).data.status == 'active' &&
+              get(/databases/$(database)/documents/invites/$(request.resource.data.connectionCode)).data.shopId == shopId
+            ) || (
+              exists(/databases/$(database)/documents/shop_directory/$(shopId)) &&
+              get(/databases/$(database)/documents/shop_directory/$(shopId)).data.status == 'active'
+            )
+          )
+        );
+        allow update: if isSuperAdmin() || (
+          isShopOwner(shopId) &&
+          request.resource.data.uid == resource.data.uid &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.status in ['approved', 'rejected']
+        ) || (
+          isOwnerUid(uid) &&
+          resource.data.status == 'rejected' &&
+          request.resource.data.uid == uid &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.status == 'pending' &&
+          nonEmptyStr(request.resource.data.connectionCode, 32) &&
+          (
+            (
+              exists(/databases/$(database)/documents/invites/$(request.resource.data.connectionCode)) &&
+              get(/databases/$(database)/documents/invites/$(request.resource.data.connectionCode)).data.status == 'active' &&
+              get(/databases/$(database)/documents/invites/$(request.resource.data.connectionCode)).data.shopId == shopId
+            ) || (
+              exists(/databases/$(database)/documents/shop_directory/$(shopId)) &&
+              get(/databases/$(database)/documents/shop_directory/$(shopId)).data.status == 'active'
+            )
+          )
+        );
+        allow delete: if isShopOwner(shopId) || isSuperAdmin();
+      }
+
+      // Brands
+      match /brands/{brandId} {
+        allow get, list: if isActiveShopMember(shopId) || isSuperAdmin();
+        allow create, update: if isSuperAdmin() || (
+          (isShopOwner(shopId) || hasShopPerm(shopId, 'canManageStock')) &&
+          request.resource.data.shopId == shopId &&
+          nonEmptyStr(request.resource.data.name, 120)
+        );
+        allow delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      // Actual Shop Stock Products (NO purchase price fields!)
+      match /products/{productId} {
+        allow get, list: if isActiveShopMember(shopId) || isSuperAdmin();
+        allow create: if isSuperAdmin() || (
+          (isShopOwner(shopId) || hasShopPerm(shopId, 'canManageStock') || hasShopPerm(shopId, 'canManagePurchases')) &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.id == productId &&
+          nonEmptyStr(request.resource.data.name, 200) &&
+          request.resource.data.quantity is int &&
+          request.resource.data.quantity >= 0 &&
+          isNonNegNum(request.resource.data.regularSellingPrice) &&
+          isNonNegNum(request.resource.data.finalSellingPrice)
+        );
+        allow update: if isSuperAdmin() || (
+          (isShopOwner(shopId) || hasShopPerm(shopId, 'canManageStock') || hasShopPerm(shopId, 'canManagePurchases')) &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.quantity is int &&
+          request.resource.data.quantity >= 0
+        ) || (
+          // Atomic POS stock deduction by active employee (only decrement quantity / remainingMeters & updatedAtUtc)
+          isActiveShopMember(shopId) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'id', 'shopId', 'name', 'urduName', 'catalogId', 'category', 'subcategory', 'subSubcategory', 'material',
+            'brandName', 'quality', 'productCode', 'barcode', 'color', 'colorShade', 'secondaryColors', 'colorPattern', 'colorCode',
+            'size', 'design', 'season', 'unit',
+            'wholesalePrice', 'perMeterPrice', 'totalMeters', 'purchaseDate', 'description', 'minStockLevel',
+            'regularSellingPrice', 'discountType', 'discountAmount', 'discountedSellingPrice', 'finalSellingPrice',
+            'imageUrl', 'createdByUid', 'createdAtUtc'
+          ]) &&
+          request.resource.data.quantity is int &&
+          request.resource.data.quantity >= 0 &&
+          request.resource.data.quantity < resource.data.quantity
+        );
+        allow delete: if isSuperAdmin() || isShopOwner(shopId) || hasShopPerm(shopId, 'canDeleteProduct');
+      }
+
+      // Media Upload, Delete, Reorder, Cover & AI Extraction Audit Logs
+      match /media_audit_logs/{logId} {
+        allow get, list: if isActiveShopMember(shopId) || isSuperAdmin();
+        allow create: if isSuperAdmin() || (
+          isActiveShopMember(shopId) &&
+          request.resource.data.id == logId &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.actorUid == request.auth.uid
+        );
+        allow update, delete: if isPrimarySuperAdmin();
+      }
+
+      // Custom Reusable Product Catalog Templates (Separated strictly from actual shop stock)
+      match /catalog_products/{templateId} {
+        allow get, list: if isActiveShopMember(shopId) || isSuperAdmin();
+        allow create, update: if isSuperAdmin() || (
+          (isShopOwner(shopId) || hasShopPerm(shopId, 'canManageStock') || hasShopPerm(shopId, 'canManagePurchases')) &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.id == templateId &&
+          nonEmptyStr(request.resource.data.name, 200) &&
+          nonEmptyStr(request.resource.data.category, 120)
+        );
+        allow delete: if isSuperAdmin() || isShopOwner(shopId) || hasShopPerm(shopId, 'canDeleteProduct');
+      }
+
+      // Custom Hierarchical Catalog Categories (Main -> Sub -> Sub-Sub -> Product Type)
+      match /catalog_categories/{nodeId} {
+        allow get, list: if isActiveShopMember(shopId) || isSuperAdmin();
+        allow create, update: if isSuperAdmin() || (
+          (isShopOwner(shopId) || hasShopPerm(shopId, 'canManageStock') || hasShopPerm(shopId, 'canManagePurchases')) &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.id == nodeId &&
+          nonEmptyStr(request.resource.data.name, 140) &&
+          request.resource.data.level in ['main', 'subcategory', 'sub_subcategory', 'product_type']
+        );
+        allow delete: if isSuperAdmin() || isShopOwner(shopId) || hasShopPerm(shopId, 'canDeleteProduct');
+      }
+
+      // Custom Shop Catalog Options (Categories, Qualities, Sizes, Designs, Colors)
+      match /catalog_meta/{docId} {
+        allow get, list: if isActiveShopMember(shopId) || isSuperAdmin();
+        allow create, update: if isSuperAdmin() || (
+          (isShopOwner(shopId) || hasShopPerm(shopId, 'canManageStock') || hasShopPerm(shopId, 'canManagePurchases')) &&
+          docId == 'preferences' &&
+          request.resource.data.shopId == shopId
+        );
+        allow delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      // Custom Shop Colors & Shades (Universal Color Management System)
+      match /catalog_colors/{colorId} {
+        allow get, list: if isActiveShopMember(shopId) || isSuperAdmin();
+        allow create, update: if isSuperAdmin() || (
+          (isShopOwner(shopId) || hasShopPerm(shopId, 'canManageStock') || hasShopPerm(shopId, 'canManagePurchases')) &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.id == colorId &&
+          nonEmptyStr(request.resource.data.name, 100)
+        );
+        allow delete: if isSuperAdmin() || isShopOwner(shopId) || hasShopPerm(shopId, 'canDeleteProduct');
+      }
+
+      // Protected Purchase Costs (Owner + explicitly permitted staff + Super Admin ONLY)
+      match /product_costs/{productId} {
+        allow get, list: if isShopOwner(shopId) || hasShopPerm(shopId, 'canViewPurchasePrice') || isSuperAdmin();
+        allow create, update: if isSuperAdmin() || (
+          (isShopOwner(shopId) || hasShopPerm(shopId, 'canManageStock') || (hasShopPerm(shopId, 'canManagePurchases') && hasShopPerm(shopId, 'canViewPurchasePrice'))) &&
+          request.resource.data.shopId == shopId &&
+          isNonNegNum(request.resource.data.purchasePrice) &&
+          isNonNegNum(request.resource.data.totalPurchaseValue)
+        );
+        allow delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      // Fabric Thaan Rolls (Shop-scoped; prevents negative remaining length & employee price tampering)
+      match /fabric_thaans/{thaanId} {
+        allow get, list: if isActiveShopMember(shopId) || isShopOwner(shopId) || isSuperAdmin();
+        allow create: if isSuperAdmin() || (
+          (isShopOwner(shopId) || hasShopPerm(shopId, 'canManageStock') || hasShopPerm(shopId, 'canManagePurchases')) &&
+          request.resource.data.shopId == shopId &&
+          isNonNegNum(request.resource.data.remainingLength) &&
+          isNonNegNum(request.resource.data.originalLength)
+        );
+        allow update: if isSuperAdmin() || (
+          request.resource.data.shopId == shopId &&
+          isNonNegNum(request.resource.data.remainingLength) &&
+          isNonNegNum(request.resource.data.originalLength) &&
+          (
+            isShopOwner(shopId) ||
+            hasShopPerm(shopId, 'canManageStock') ||
+            hasShopPerm(shopId, 'canManagePurchases') ||
+            hasShopPerm(shopId, 'canAdjustStock') ||
+            hasShopPerm(shopId, 'canProcessReturns') ||
+            (
+              isActiveShopMember(shopId) &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['remainingLength', 'status', 'updatedAtUtc']) &&
+              request.resource.data.remainingLength <= resource.data.remainingLength
+            )
+          )
+        );
+        allow delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      // Private Fabric Thaan Purchase Costs (Owner + canViewPurchasePrice + Super Admin ONLY)
+      match /fabric_thaan_costs/{thaanId} {
+        allow get, list: if isShopOwner(shopId) || hasShopPerm(shopId, 'canViewPurchasePrice') || isSuperAdmin();
+        allow create, update: if isSuperAdmin() || (
+          (isShopOwner(shopId) || (hasShopPerm(shopId, 'canViewPurchasePrice') && (hasShopPerm(shopId, 'canManagePurchases') || hasShopPerm(shopId, 'canManageStock') || hasShopPerm(shopId, 'canEditPurchasePrice')))) &&
+          request.resource.data.shopId == shopId &&
+          isNonNegNum(request.resource.data.purchasePriceFullThaan)
+        );
+        allow delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      // Append-Only Fabric Cutting, Return, Exchange & Adjustment Audit History
+      match /fabric_cut_logs/{logId} {
+        allow get, list: if isShopOwner(shopId) || isSuperAdmin() || (
+          isActiveShopMember(shopId) && resource.data.actorUid == request.auth.uid
+        );
+        allow create: if isSuperAdmin() || (
+          (isShopOwner(shopId) || isActiveShopMember(shopId)) &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.actorUid == request.auth.uid
+        );
+        allow update: if false;
+        allow delete: if isSuperAdmin();
+      }
+
+      // Configurable Fabric Units, Categories (A/B/C) & Colour Swatches
+      match /fabric_settings/{docId} {
+        allow get, list: if isActiveShopMember(shopId) || isShopOwner(shopId) || isSuperAdmin();
+        allow create, update: if isSuperAdmin() || (
+          (isShopOwner(shopId) || hasShopPerm(shopId, 'canManageFabricCatalog') || hasShopPerm(shopId, 'canManageStock')) &&
+          request.resource.data.shopId == shopId
+        );
+        allow delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      // Employee Non-Financial Bill Confirmation Shells (ZERO monetary totals!)
+      match /bills_employee/{billId} {
+        allow get, list: if isShopOwner(shopId) || isSuperAdmin() || (
+          isActiveShopMember(shopId) && resource.data.employeeUid == request.auth.uid
+        );
+        allow create: if isSuperAdmin() || (
+          isActiveShopMember(shopId) &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.id == billId &&
+          request.resource.data.employeeUid == request.auth.uid &&
+          !request.resource.data.keys().hasAny([
+            'finalPayable', 'originalSubtotal', 'totalDiscount', 'grossProfit', 'totalCogs', 'amountReceived', 'remainingBalance', 'items'
+          ])
+        );
+        allow update, delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      // Full Financial Sales Ledger (STRICTLY OWNER & SUPER ADMIN ONLY — ZERO EMPLOYEE ACCESS)
+      match /sales/{saleId} {
+        allow get, list: if isShopOwner(shopId) || isSuperAdmin();
+        allow create: if isSuperAdmin() || (
+          isActiveShopMember(shopId) &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.id == saleId &&
+          (isShopOwner(shopId) || request.resource.data.employeeUid == request.auth.uid) &&
+          isNonNegNum(request.resource.data.finalPayable) &&
+          isNonNegNum(request.resource.data.amountReceived) &&
+          validIsoDate(request.resource.data.txDate) &&
+          request.resource.data.items is list &&
+          request.resource.data.items.size() >= 1 &&
+          request.resource.data.items.size() <= 100
+        );
+        allow update, delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      // Customers (Non-financial directory for POS lookup & deduplication)
+      match /customers/{customerId} {
+        allow get, list: if isActiveShopMember(shopId) || isSuperAdmin();
+        allow create: if isSuperAdmin() || (
+          isActiveShopMember(shopId) &&
+          request.resource.data.shopId == shopId &&
+          nonEmptyStr(request.resource.data.name, 120)
+        );
+        allow update: if isSuperAdmin() || (
+          (isShopOwner(shopId) || hasShopPerm(shopId, 'canManageCustomers')) &&
+          request.resource.data.shopId == shopId &&
+          nonEmptyStr(request.resource.data.name, 120)
+        );
+        allow delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      // Customer Financial Ledgers / Udhaar (Owner + permitted customer managers + Super Admin)
+      match /customer_ledgers/{customerId} {
+        allow get, list: if isShopOwner(shopId) || hasShopPerm(shopId, 'canManageCustomers') || isSuperAdmin();
+        allow create, update: if isSuperAdmin() || (
+          isActiveShopMember(shopId) &&
+          request.resource.data.shopId == shopId &&
+          isNonNegNum(request.resource.data.totalPurchases) &&
+          isNonNegNum(request.resource.data.totalPayments) &&
+          isNonNegNum(request.resource.data.outstandingDues)
+        );
+        allow delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      // Payments, Purchases, Expenses, Returns, Exchanges (Owner / permitted / Super Admin)
+      match /payments/{paymentId} {
+        allow get, list: if isShopOwner(shopId) || hasShopPerm(shopId, 'canManageCustomers') || isSuperAdmin();
+        allow create: if isSuperAdmin() || ((isShopOwner(shopId) || hasShopPerm(shopId, 'canManageCustomers')) && request.resource.data.shopId == shopId);
+        allow update, delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      match /purchases/{purchaseId} {
+        allow get, list: if isShopOwner(shopId) || hasShopPerm(shopId, 'canManagePurchases') || isSuperAdmin();
+        allow create, update: if isSuperAdmin() || ((isShopOwner(shopId) || hasShopPerm(shopId, 'canManagePurchases')) && request.resource.data.shopId == shopId);
+        allow delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      match /suppliers/{supplierId} {
+        allow get, list: if isShopOwner(shopId) || hasShopPerm(shopId, 'canManagePurchases') || isSuperAdmin();
+        allow create, update: if isSuperAdmin() || ((isShopOwner(shopId) || hasShopPerm(shopId, 'canManagePurchases')) && request.resource.data.shopId == shopId);
+        allow delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      match /discounts/{discountId} {
+        allow get, list: if isActiveShopMember(shopId) || isSuperAdmin();
+        allow create, update: if isSuperAdmin() || ((isShopOwner(shopId) || hasShopPerm(shopId, 'canManageDiscounts')) && request.resource.data.shopId == shopId);
+        allow delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      match /returns/{returnId} {
+        allow get, list: if isShopOwner(shopId) || hasShopPerm(shopId, 'canProcessReturns') || isSuperAdmin();
+        allow create: if isSuperAdmin() || ((isShopOwner(shopId) || hasShopPerm(shopId, 'canProcessReturns')) && request.resource.data.shopId == shopId);
+        allow update, delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      match /exchanges/{exchangeId} {
+        allow get, list: if isShopOwner(shopId) || hasShopPerm(shopId, 'canProcessReturns') || isSuperAdmin();
+        allow create: if isSuperAdmin() || ((isShopOwner(shopId) || hasShopPerm(shopId, 'canProcessReturns')) && request.resource.data.shopId == shopId);
+        allow update, delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      match /expenses/{expenseId} {
+        allow get, list: if isShopOwner(shopId) || hasShopPerm(shopId, 'canManageExpenses') || isSuperAdmin();
+        allow create: if isSuperAdmin() || ((isShopOwner(shopId) || hasShopPerm(shopId, 'canManageExpenses')) && request.resource.data.shopId == shopId);
+        allow update, delete: if isSuperAdmin() || isShopOwner(shopId);
+      }
+
+      match /stock_movements/{movementId} {
+        allow get, list: if isActiveShopMember(shopId) || isSuperAdmin();
+        allow create: if isSuperAdmin() || (isActiveShopMember(shopId) && request.resource.data.shopId == shopId);
+        allow update, delete: if isSuperAdmin();
+      }
+
+      // Attendance & Audited Corrections (Preserved permanently)
+      match /attendance/{attId} {
+        allow get, list: if isShopOwner(shopId) || isSuperAdmin() || (
+          isActiveShopMember(shopId) && resource.data.uid == request.auth.uid
+        );
+        allow create: if isSuperAdmin() || (
+          isActiveShopMember(shopId) &&
+          request.resource.data.shopId == shopId &&
+          validIsoDate(request.resource.data.date) &&
+          request.resource.data.status in ['present', 'late', 'half_day', 'leave', 'absent'] &&
+          (
+            isShopOwner(shopId) ||
+            (request.resource.data.uid == request.auth.uid && request.resource.data.status in ['present', 'late'])
+          )
+        );
+        allow update: if isSuperAdmin() || (
+          isShopOwner(shopId) &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.uid == resource.data.uid &&
+          request.resource.data.date == resource.data.date
+        ) || (
+          isActiveShopMember(shopId) &&
+          resource.data.uid == request.auth.uid &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['id', 'shopId', 'uid', 'date', 'status', 'correctedByUid', 'correctedByName'])
+        );
+        allow delete: if isSuperAdmin();
+      }
+
+      match /attendance_audit_logs/{logId} {
+        allow get, list: if isShopOwner(shopId) || isSuperAdmin();
+        allow create: if isSuperAdmin() || (
+          isShopOwner(shopId) &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.actorUid == request.auth.uid
+        );
+        allow update: if false;
+        allow delete: if isSuperAdmin();
+      }
+
+      // Employee Salary & Payroll Ledger (Never deleted on employee removal!)
+      match /employee_salaries/{salaryId} {
+        allow get, list: if isShopOwner(shopId) || isSuperAdmin() || (
+          isActiveShopMember(shopId) && resource.data.employeeUid == request.auth.uid
+        );
+        allow create, update: if isSuperAdmin() || (
+          isShopOwner(shopId) &&
+          request.resource.data.shopId == shopId &&
+          isNonNegNum(request.resource.data.netPaid)
+        );
+        allow delete: if isSuperAdmin();
+      }
+
+      match /audit_logs/{logId} {
+        allow get, list: if isShopOwner(shopId) || isSuperAdmin() || (
+          isActiveShopMember(shopId) && resource.data.actorUid == request.auth.uid
+        );
+        allow create: if isSuperAdmin() || (
+          isActiveShopMember(shopId) &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.actorUid == request.auth.uid
+        );
+        allow update: if false;
+        allow delete: if isSuperAdmin();
+      }
+
+      // Append-Only Employee Sales & Mobile Printer Records (Tamper-Resistant)
+      match /print_records/{recordId} {
+        allow get, list: if isShopOwner(shopId) || isSuperAdmin();
+        allow create: if isSuperAdmin() || (
+          isActiveShopMember(shopId) &&
+          request.resource.data.shopId == shopId &&
+          request.resource.data.id == recordId &&
+          request.resource.data.employeeUid == request.auth.uid &&
+          request.resource.data.printStatus in ['sent', 'completed', 'failed', 'cancelled', 'unauthorized'] &&
+          nonEmptyStr(request.resource.data.invoiceNumber, 64)
+        );
+        allow update, delete: if false;
+      }
+
+      // Subscription Reminder & Approval Notifications (Owner & Staff Read-Only Alerts, Super Admin Full)
+      match /subscription_notifications/{notifId} {
+        allow get, list: if isShopOwnerMemberRecord(shopId) || (
+          memberExists(shopId) &&
+          getMemberDoc(shopId).data.status == 'active'
+        ) || isSuperAdmin();
+        allow create: if hasBilingualNotificationFields(request.resource.data) && (
+          isSuperAdmin() || (
+            isShopOwner(shopId) &&
+            request.resource.data.shopId == shopId &&
+            request.resource.data.milestone in ['10_days', '5_days', '3_days', '1_day', 'expiry_day', 'payment_submitted'] &&
+            request.resource.data.read == false
+          )
+        );
+        allow update: if isSuperAdmin() || (
+          isShopOwnerMemberRecord(shopId) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAtUtc']) &&
+          request.resource.data.read == true
+        );
+        allow delete: if isSuperAdmin();
+      }
+    }
+
+    // ── 7. Duplicate Transaction ID Locks & Shop Subscription Payments ──
+    match /subscription_tx_locks/{txKey} {
+      allow get: if isAuthenticated();
+      allow list: if isSuperAdmin();
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        !exists(/databases/$(database)/documents/subscription_tx_locks/$(txKey)) &&
+        request.resource.data.txKey == txKey &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        isShopOwnerMemberRecord(request.resource.data.shopId) &&
+        nonEmptyStr(request.resource.data.normalizedRef, 120) &&
+        nonEmptyStr(request.resource.data.paymentId, 80)
+      );
+      allow update, delete: if false;
+    }
+
+    match /subscription_payments/{paymentId} {
+      allow get: if hasSuperAdminPerm('canManagePayments') || (
+        isAuthenticated() &&
+        resource.data.ownerUid == request.auth.uid &&
+        isShopOwnerMemberRecord(resource.data.shopId)
+      );
+      allow list: if hasSuperAdminPerm('canManagePayments') || (
+        isAuthenticated() &&
+        resource.data.ownerUid == request.auth.uid
+      );
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.id == paymentId &&
+        request.resource.data.submittedByUid == request.auth.uid &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        isShopOwnerMemberRecord(request.resource.data.shopId) &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.paymentMethod == 'Easypaisa' &&
+        request.resource.data.amount is int &&
+        (
+          (
+            !exists(/databases/$(database)/documents/platform_settings/subscription) &&
+            request.resource.data.amount >= 500 &&
+            request.resource.data.amount <= 12000 &&
+            (
+              !('months' in request.resource.data) ||
+              (
+                request.resource.data.months is int &&
+                request.resource.data.months >= 1 &&
+                request.resource.data.months <= 24 &&
+                request.resource.data.amount == 500 * request.resource.data.months
+              )
+            )
+          ) || (
+            exists(/databases/$(database)/documents/platform_settings/subscription) &&
+            request.resource.data.amount >= get(/databases/$(database)/documents/platform_settings/subscription).data.subscriptionPricePkr &&
+            request.resource.data.amount <= get(/databases/$(database)/documents/platform_settings/subscription).data.subscriptionPricePkr * 24 &&
+            (
+              !('months' in request.resource.data) ||
+              (
+                request.resource.data.months is int &&
+                request.resource.data.months >= 1 &&
+                request.resource.data.months <= 24 &&
+                request.resource.data.amount == get(/databases/$(database)/documents/platform_settings/subscription).data.subscriptionPricePkr * request.resource.data.months
+              )
+            )
+          )
+        ) &&
+        request.resource.data.durationDays is int &&
+        request.resource.data.durationDays >= 1 &&
+        request.resource.data.durationDays <= 730 &&
+        nonEmptyStr(request.resource.data.transactionRef, 120) &&
+        (!('trackingId' in request.resource.data) || optStr(request.resource.data.trackingId, 120)) &&
+        (!('senderPhone' in request.resource.data) || optStr(request.resource.data.senderPhone, 40)) &&
+        (!('registeredPhone' in request.resource.data) || optStr(request.resource.data.registeredPhone, 40)) &&
+        (!('receiverPhone' in request.resource.data) || optStr(request.resource.data.receiverPhone, 40)) &&
+        (!('receiverAccountHolder' in request.resource.data) || optStr(request.resource.data.receiverAccountHolder, 120)) &&
+        (!('paymentTime' in request.resource.data) || optStr(request.resource.data.paymentTime, 30)) &&
+        nonEmptyStr(request.resource.data.receiptImageUrl, 360000)
+      );
+      allow update: if hasSuperAdminPerm('canManagePayments');
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    // ── 7b. Monthly Payment Cycles & Primary-Exclusive Extra Payment Time Requests ──
+    match /monthly_payment_cycles/{cycleId} {
+      allow get: if hasSuperAdminPerm('canManagePayments') || (
+        isAuthenticated() &&
+        resource.data.ownerUid == request.auth.uid &&
+        isShopOwnerMemberRecord(resource.data.shopId)
+      );
+      allow list: if hasSuperAdminPerm('canManagePayments') || (
+        isAuthenticated() &&
+        resource.data.ownerUid == request.auth.uid
+      );
+      allow create: if isPrimarySuperAdmin() || (
+        hasSuperAdminPerm('canManagePayments') &&
+        !request.resource.data.keys().hasAny(['extraTimeApprovedByUid']) &&
+        request.resource.data.status != 'extra_time'
+      ) || (
+        isAuthenticated() &&
+        request.resource.data.id == cycleId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        isShopOwnerMemberRecord(request.resource.data.shopId) &&
+        request.resource.data.status in ['unpaid', 'pending_verification', 'overdue'] &&
+        request.resource.data.paidAmountPkr == 0
+      );
+      allow update: if isPrimarySuperAdmin() || (
+        hasSuperAdminPerm('canManagePayments') &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'extraTimeApprovedByUid', 'extraDaysGranted', 'extendedDeadlineMs', 'extendedDeadlineUtc'
+        ]) &&
+        request.resource.data.status != 'extra_time'
+      ) || (
+        isAuthenticated() &&
+        resource.data.ownerUid == request.auth.uid &&
+        isShopOwnerMemberRecord(resource.data.shopId) &&
+        request.resource.data.ownerUid == resource.data.ownerUid &&
+        request.resource.data.shopId == resource.data.shopId &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'id', 'shopId', 'ownerUid', 'cycleMonth', 'paidAmountPkr',
+          'extraDaysGranted', 'extendedDeadlineMs', 'extendedDeadlineUtc', 'extraTimeApprovedByUid'
+        ]) &&
+        request.resource.data.status in ['unpaid', 'pending_verification', 'overdue']
+      );
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /extra_time_requests/{reqId} {
+      allow get: if isPrimarySuperAdmin() || (
+        isAuthenticated() &&
+        resource.data.ownerUid == request.auth.uid
+      );
+      allow list: if isPrimarySuperAdmin() || (
+        isAuthenticated() &&
+        resource.data.ownerUid == request.auth.uid
+      );
+      allow create: if isAuthenticated() &&
+        request.resource.data.id == reqId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        isShopOwnerMemberRecord(request.resource.data.shopId) &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.requestedDays is int &&
+        request.resource.data.requestedDays >= 1 &&
+        request.resource.data.requestedDays <= 30 &&
+        nonEmptyStr(request.resource.data.reason, 500);
+      allow update, delete: if isPrimarySuperAdmin();
+    }
+
+    // ── 8. Super Admin Persistent Notifications & FCM Push Tokens ──
+    match /super_admin_notifications/{notifId} {
+      allow get, list: if hasSuperAdminPerm('canManagePayments') || hasSuperAdminPerm('canViewBackups');
+      allow create: if hasBilingualNotificationFields(request.resource.data) && (
+        isSuperAdmin() || (
+          isAuthenticated() &&
+          !exists(/databases/$(database)/documents/super_admin_notifications/$(notifId)) &&
+          request.resource.data.id == notifId &&
+          request.resource.data.read == false &&
+          nonEmptyStr(request.resource.data.shopId, 64) &&
+          (
+            (
+              request.resource.data.type == 'payment_submitted' &&
+              nonEmptyStr(request.resource.data.paymentId, 80) &&
+              isShopOwnerMemberRecord(request.resource.data.shopId) &&
+              (!('receiptImageUrl' in request.resource.data) || optStr(request.resource.data.receiptImageUrl, 360000))
+            ) || (
+              request.resource.data.type in ['order_placed', 'order_cancelled', 'order_amendment', 'return_requested', 'delivery_exception'] &&
+              'orderId' in request.resource.data &&
+              nonEmptyStr(request.resource.data.orderId, 80) &&
+              exists(/databases/$(database)/documents/marketplace_orders/$(request.resource.data.orderId)) &&
+              (
+                get(/databases/$(database)/documents/marketplace_orders/$(request.resource.data.orderId)).data.customerUid == request.auth.uid ||
+                isActiveShopMember(get(/databases/$(database)/documents/marketplace_orders/$(request.resource.data.orderId)).data.shopId)
+              )
+            ) || (
+              request.resource.data.type == 'review_reported' &&
+              'reviewId' in request.resource.data &&
+              nonEmptyStr(request.resource.data.reviewId, 80) &&
+              exists(/databases/$(database)/documents/marketplace_reviews/$(request.resource.data.reviewId))
+            ) || (
+              request.resource.data.type in ['complaint_submitted', 'complaint_reopened'] &&
+              'complaintId' in request.resource.data &&
+              nonEmptyStr(request.resource.data.complaintId, 80) &&
+              exists(/databases/$(database)/documents/complaints/$(request.resource.data.complaintId)) &&
+              get(/databases/$(database)/documents/complaints/$(request.resource.data.complaintId)).data.userId == request.auth.uid
+            )
+          )
+        )
+      );
+      allow update: if hasSuperAdminPerm('canManagePayments') || hasSuperAdminPerm('canViewBackups');
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /platform_fcm_tokens/{tokenId} {
+      allow get: if isSuperAdmin() || (isAuthenticated() && resource.data.uid == request.auth.uid);
+      allow list: if isSuperAdmin();
+      allow create, update: if isAuthenticated() &&
+        request.resource.data.id == tokenId &&
+        request.resource.data.uid == request.auth.uid &&
+        nonEmptyStr(request.resource.data.token, 512) &&
+        (
+          request.resource.data.role in ['owner', 'employee', 'customer'] ||
+          (
+            request.resource.data.role == 'super_admin' &&
+            isSuperAdmin()
+          )
+        );
+      allow delete: if isPrimarySuperAdmin() || (isAuthenticated() && resource.data.uid == request.auth.uid);
+    }
+
+    // ── 9. Isolated Platform Backups & Restoration Audit Logs (Permission-Gated) ──
+    match /platform_backups/{backupId} {
+      allow get, list, create, update, delete: if hasSuperAdminPerm('canViewBackups');
+
+      match /chunks/{chunkId} {
+        allow get, list, create, update, delete: if hasSuperAdminPerm('canViewBackups');
+      }
+    }
+
+    match /backup_restore_logs/{logId} {
+      allow get, list: if hasSuperAdminPerm('canViewBackups');
+      allow create: if hasSuperAdminPerm('canViewBackups') &&
+        request.resource.data.id == logId &&
+        request.resource.data.actorUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // ── 10. Subscription Audit & Lifecycle History ──
+    match /subscription_history/{eventId} {
+      allow get: if hasSuperAdminPerm('canManagePayments') || (
+        isAuthenticated() &&
+        isShopOwnerMemberRecord(resource.data.shopId)
+      );
+      allow list: if hasSuperAdminPerm('canManagePayments') || (
+        isAuthenticated() &&
+        resource.data.ownerUid == request.auth.uid
+      );
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.id == eventId &&
+        request.resource.data.actorUid == request.auth.uid &&
+        isShopOwnerMemberRecord(request.resource.data.shopId) &&
+        request.resource.data.eventType in ['trial_started', 'payment_submitted']
+      );
+      allow update, delete: if isPrimarySuperAdmin();
+    }
+
+    // ── 11. Platform Settings (Subscription, Languages, Notifications, Contact, Backup, Payment Stats) ──
+    match /platform_settings/{settingId} {
+      allow get: if settingId in ['languages', 'marketplace', 'contact', 'branding', 'storage'] || (isAuthenticated() && settingId in ['subscription', 'notifications']) || isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create, update: if (
+        (
+          settingId == 'subscription' &&
+          request.resource.data.id == 'subscription' &&
+          request.resource.data.accountHolderName == 'Hassan Ayoub' &&
+          request.resource.data.easypaisaNumber == '03028808901' &&
+          request.resource.data.subscriptionPricePkr == 500 &&
+          request.resource.data.subscriptionDurationDays is int &&
+          request.resource.data.subscriptionDurationDays >= 1 &&
+          request.resource.data.subscriptionDurationDays <= 365 &&
+          request.resource.data.freeTrialDays is int &&
+          request.resource.data.freeTrialDays >= 1 &&
+          request.resource.data.freeTrialDays <= 90 &&
+          (
+            isPrimarySuperAdmin() || (
+              hasSuperAdminPerm('canManagePayments') && (
+                !exists(/databases/$(database)/documents/platform_settings/subscription)
+                  ? (!('autoSuspendEnabled' in request.resource.data) || request.resource.data.autoSuspendEnabled != true)
+                  : (
+                      !('autoSuspendEnabled' in resource.data)
+                        ? (!('autoSuspendEnabled' in request.resource.data) || request.resource.data.autoSuspendEnabled == true)
+                        : (('autoSuspendEnabled' in request.resource.data) && request.resource.data.autoSuspendEnabled == resource.data.autoSuspendEnabled)
+                    )
+              )
+            )
+          )
+        ) || (
+          settingId == 'backup' &&
+          request.resource.data.id == settingId &&
+          hasSuperAdminPerm('canViewBackups')
+        ) || (
+          settingId in ['notifications', 'payment_stats'] &&
+          request.resource.data.id == settingId &&
+          hasSuperAdminPerm('canManagePayments')
+        ) || (
+          settingId == 'languages' &&
+          request.resource.data.id == settingId &&
+          isSuperAdmin()
+        ) || (
+          settingId == 'marketplace' &&
+          request.resource.data.id == 'marketplace' &&
+          request.resource.data.commissionRate == 0.02 &&
+          (
+            (
+              request.resource.data.commissionEasypaisaNumber == '03028808901' &&
+              request.resource.data.commissionAccountTitle == 'Hassan Ayoub'
+            ) || (
+              request.resource.data.easypaisaNumber == '03028808901' &&
+              request.resource.data.easypaisaAccountName == 'Hassan Ayoub'
+            )
+          ) &&
+          isSuperAdmin()
+        ) || (
+          settingId == 'contact' &&
+          request.resource.data.id == 'contact' &&
+          nonEmptyStr(request.resource.data.adminDisplayName, 120) &&
+          nonEmptyStr(request.resource.data.supportPhone, 40) &&
+          isPrimarySuperAdmin()
+        ) || (
+          settingId == 'branding' &&
+          request.resource.data.id == 'branding' &&
+          request.resource.data.showBismillahDurood is bool &&
+          isPrimarySuperAdmin()
+        ) || (
+          settingId == 'storage' &&
+          request.resource.data.id == 'storage' &&
+          request.resource.data.maxProductImageMb is int &&
+          request.resource.data.maxProductImageMb >= 1 &&
+          request.resource.data.maxProductImageMb <= 20 &&
+          request.resource.data.maxProductVideoMb is int &&
+          request.resource.data.maxProductVideoMb >= 5 &&
+          request.resource.data.maxProductVideoMb <= 100 &&
+          request.resource.data.maxDocumentMb is int &&
+          request.resource.data.maxDocumentMb >= 1 &&
+          request.resource.data.maxDocumentMb <= 25 &&
+          isPrimarySuperAdmin()
+        )
+      );
+      allow delete: if false;
+    }
+
+    // ── 12. Multi-Shop Marketplace Storefronts, Public Catalog & Offers ──
+    match /marketplace_shops/{shopId} {
+      allow get, list: if (
+        resource.data.marketplaceVisible == true &&
+        resource.data.approvalStatus == 'approved' &&
+        resource.data.status == 'active'
+      ) || memberExists(shopId) || isSuperAdmin();
+
+      allow create: if isSuperAdmin() || (
+        isShopOwner(shopId) &&
+        request.resource.data.shopId == shopId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.approvalStatus == 'pending_approval' &&
+        request.resource.data.marketplaceVisible == false &&
+        (!('isPinned' in request.resource.data) || request.resource.data.isPinned == false) &&
+        nonEmptyStr(request.resource.data.name, 120)
+      );
+
+      allow update: if isSuperAdmin() || (
+        isShopOwner(shopId) &&
+        request.resource.data.shopId == resource.data.shopId &&
+        request.resource.data.ownerUid == resource.data.ownerUid &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'shopId', 'shopCode', 'ownerUid', 'approvalStatus', 'approvedAtUtc', 'approvedByUid', 'suspensionReason', 'createdAtUtc',
+          'isPinned', 'pinOrder', 'featuredLabel', 'pinnedByUid', 'pinnedByEmail', 'pinnedAtUtc'
+        ]) &&
+        (
+          resource.data.approvalStatus == 'approved' ||
+          request.resource.data.marketplaceVisible == false
+        )
+      ) || (
+        // Verified review rating aggregation update when customer posts review
+        isAuthenticated() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ratingAvg', 'reviewCount', 'updatedAtUtc']) &&
+        request.resource.data.reviewCount is int &&
+        request.resource.data.reviewCount >= 0 &&
+        request.resource.data.ratingAvg >= 0 &&
+        request.resource.data.ratingAvg <= 5
+      );
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /marketplace_products/{productId} {
+      allow get, list: if (
+        resource.data.marketplaceVisible == true &&
+        resource.data.shopVisible == true
+      ) || isActiveShopMember(resource.data.shopId) || isSuperAdmin();
+
+      allow create: if isSuperAdmin() || (
+        (isShopOwner(request.resource.data.shopId) || hasShopPerm(request.resource.data.shopId, 'canManageStock') || hasShopPerm(request.resource.data.shopId, 'canManagePurchases')) &&
+        request.resource.data.id == productId &&
+        nonEmptyStr(request.resource.data.name, 200) &&
+        !request.resource.data.keys().hasAny(['purchasePrice', 'totalPurchaseValue']) &&
+        isNonNegNum(request.resource.data.finalSellingPrice)
+      );
+
+      allow update: if isSuperAdmin() || (
+        (isShopOwner(resource.data.shopId) || hasShopPerm(resource.data.shopId, 'canManageStock') || hasShopPerm(resource.data.shopId, 'canManagePurchases')) &&
+        request.resource.data.shopId == resource.data.shopId &&
+        !request.resource.data.keys().hasAny(['purchasePrice', 'totalPurchaseValue'])
+      ) || (
+        // Customer checkout stock reservation or cancellation release: ONLY quantity, reservedQuantity & updatedAtUtc
+        isAuthenticated() &&
+        resource.data.marketplaceVisible == true &&
+        resource.data.shopVisible == true &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'reservedQuantity', 'updatedAtUtc']) &&
+        request.resource.data.quantity is int &&
+        request.resource.data.quantity >= 0 &&
+        (!('reservedQuantity' in request.resource.data) || (request.resource.data.reservedQuantity is int && request.resource.data.reservedQuantity >= 0))
+      );
+
+      allow delete: if isSuperAdmin() || isShopOwner(resource.data.shopId) || hasShopPerm(resource.data.shopId, 'canDeleteProduct');
+    }
+
+    match /marketplace_offers/{offerId} {
+      allow get, list: if resource.data.active == true || isActiveShopMember(resource.data.shopId) || isSuperAdmin();
+      allow create: if isSuperAdmin() || (
+        (isShopOwner(request.resource.data.shopId) || hasShopPerm(request.resource.data.shopId, 'canManageDiscounts')) &&
+        request.resource.data.id == offerId &&
+        nonEmptyStr(request.resource.data.title, 160)
+      );
+      allow update: if isSuperAdmin() || (
+        (isShopOwner(resource.data.shopId) || hasShopPerm(resource.data.shopId, 'canManageDiscounts')) &&
+        request.resource.data.shopId == resource.data.shopId
+      ) || (
+        isAuthenticated() &&
+        resource.data.active == true &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usageCount', 'updatedAtUtc']) &&
+        request.resource.data.usageCount == resource.data.usageCount + 1
+      );
+      allow delete: if isSuperAdmin() || isShopOwner(resource.data.shopId);
+    }
+
+    // ── 13. Customer Marketplace Orders, 2% Commission Ledger & Payouts ──
+    match /marketplace_orders/{orderId} {
+      allow get, list: if isSuperAdmin() ||
+        isActiveShopMember(resource.data.shopId) ||
+        (isAuthenticated() && resource.data.customerUid == request.auth.uid);
+
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.id == orderId &&
+        request.resource.data.customerUid == request.auth.uid &&
+        request.resource.data.status in ['NEW', 'Pending'] &&
+        request.resource.data.paymentMethod in ['Easypaisa', 'EasyPaisa', 'COD'] &&
+        (!('orderLocked' in request.resource.data) || request.resource.data.orderLocked == false) &&
+        request.resource.data.commissionRate == 0.02 &&
+        request.resource.data.commissionRecorded == false &&
+        nonEmptyStr(request.resource.data.shopId, 64) &&
+        nonEmptyStr(request.resource.data.orderNumber, 40) &&
+        isNonNegNum(request.resource.data.discountedClothingTotal) &&
+        isNonNegNum(request.resource.data.deliveryChargePkr) &&
+        isNonNegNum(request.resource.data.grandTotalPayable) &&
+        isNonNegNum(request.resource.data.commissionAmountPkr) &&
+        request.resource.data.items is list &&
+        request.resource.data.items.size() >= 1 &&
+        request.resource.data.items.size() <= 100
+      );
+
+      allow update: if isSuperAdmin() || (
+        isActiveShopMember(resource.data.shopId) &&
+        request.resource.data.shopId == resource.data.shopId &&
+        request.resource.data.customerUid == resource.data.customerUid &&
+        request.resource.data.commissionRate == 0.02 &&
+        (
+          request.resource.data.paymentMethod == resource.data.paymentMethod ||
+          request.resource.data.paymentMethod in ['Easypaisa', 'EasyPaisa', 'COD']
+        ) &&
+        (
+          (!('orderLocked' in resource.data) || resource.data.orderLocked != true) ||
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'confirmationSnapshot', 'orderLocked', 'acceptedAtUtc', 'acceptedAtPkt',
+            'acceptedByUid', 'acceptedByName', 'customerUid', 'shopId', 'orderNumber',
+            'items', 'clothingSubtotalBeforeOffer', 'offerDiscountAmount',
+            'discountedClothingTotal', 'deliveryChargePkr', 'grandTotalPayable', 'commissionRate'
+          ])
+        )
+      ) || (
+        // Customer updates: upload payment proof, cancel while Pending/NEW, request cancellation, request return, or apply approved amendment
+        isAuthenticated() &&
+        resource.data.customerUid == request.auth.uid &&
+        request.resource.data.shopId == resource.data.shopId &&
+        request.resource.data.customerUid == resource.data.customerUid &&
+        (
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'id', 'orderNumber', 'shopId', 'customerUid', 'items', 'discountedClothingTotal',
+              'deliveryChargePkr', 'grandTotalPayable', 'commissionRate', 'commissionAmountPkr',
+              'commissionRecorded', 'commissionId', 'paymentVerifiedAtUtc', 'paymentVerifiedByUid',
+              'deliveredAtUtc', 'stockDeducted', 'confirmationSnapshot', 'orderLocked',
+              'acceptedAtUtc', 'acceptedAtPkt', 'acceptedByUid', 'acceptedByName'
+            ]) &&
+            (
+              (
+                resource.data.status in ['NEW', 'Pending'] &&
+                request.resource.data.status in ['NEW', 'Pending', 'CANCELLED', 'Cancelled', 'Cancellation Requested']
+              ) || (
+                resource.data.status in ['Confirmed', 'Processing', 'Ready for Dispatch', 'Shipped', 'Out for Delivery'] &&
+                request.resource.data.status == 'Cancellation Requested'
+              ) || (
+                resource.data.status in ['DELIVERED', 'Delivered', 'Completed'] &&
+                request.resource.data.status in ['DELIVERED', 'Delivered', 'Completed', 'RETURN_REQUESTED', 'Return Requested']
+              ) || (
+                request.resource.data.status == resource.data.status &&
+                request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                  'paymentTransactionId', 'paymentSenderNumber', 'paymentProofUrl',
+                  'paymentProofSubmittedAtUtc', 'paymentVerificationStatus', 'paymentStatus', 'timeline', 'updatedAtUtc'
+                ]) &&
+                request.resource.data.paymentVerificationStatus == 'pending_verification'
+              )
+            )
+          ) || (
+            // Customer approving an Order Amendment (strictly bounded keys; confirmationSnapshot stays untouched)
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'items', 'discountedClothingTotal', 'deliveryChargePkr', 'grandTotalPayable',
+              'commissionAmountPkr', 'amendmentCount', 'timeline', 'updatedAtUtc'
+            ]) &&
+            request.resource.data.amendmentCount is int &&
+            request.resource.data.amendmentCount >= 1
+          )
+        )
+      );
+
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /order_amendments/{amendId} {
+      allow get, list: if isSuperAdmin() ||
+        isActiveShopMember(resource.data.shopId) ||
+        (isAuthenticated() && resource.data.customerUid == request.auth.uid);
+      allow create: if isSuperAdmin() || (
+        isActiveShopMember(request.resource.data.shopId) &&
+        request.resource.data.id == amendId &&
+        request.resource.data.status == 'pending_customer' &&
+        nonEmptyStr(request.resource.data.orderId, 80) &&
+        nonEmptyStr(request.resource.data.reason, 500)
+      );
+      allow update: if isSuperAdmin() || (
+        isAuthenticated() &&
+        resource.data.customerUid == request.auth.uid &&
+        resource.data.status == 'pending_customer' &&
+        request.resource.data.status in ['approved', 'rejected'] &&
+        request.resource.data.orderId == resource.data.orderId &&
+        request.resource.data.shopId == resource.data.shopId &&
+        request.resource.data.customerUid == resource.data.customerUid
+      ) || (
+        isActiveShopMember(resource.data.shopId) &&
+        resource.data.status == 'pending_customer' &&
+        request.resource.data.status == 'cancelled'
+      );
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /order_cancellations/{cancelId} {
+      allow get, list: if isSuperAdmin() ||
+        isActiveShopMember(resource.data.shopId) ||
+        (isAuthenticated() && resource.data.customerUid == request.auth.uid);
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.id == cancelId &&
+        request.resource.data.status == 'pending' &&
+        nonEmptyStr(request.resource.data.orderId, 80) &&
+        nonEmptyStr(request.resource.data.reason, 500) &&
+        (
+          request.resource.data.customerUid == request.auth.uid ||
+          isActiveShopMember(request.resource.data.shopId)
+        )
+      );
+      allow update: if isSuperAdmin() || (
+        isActiveShopMember(resource.data.shopId) &&
+        resource.data.status == 'pending' &&
+        request.resource.data.status in ['approved', 'rejected']
+      );
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /coupon_redemptions/{redemptionId} {
+      allow get: if isSuperAdmin() ||
+        (isAuthenticated() && (!exists(/databases/$(database)/documents/coupon_redemptions/$(redemptionId)) || resource.data.customerUid == request.auth.uid)) ||
+        (isAuthenticated() && exists(/databases/$(database)/documents/coupon_redemptions/$(redemptionId)) && isActiveShopMember(resource.data.shopId));
+      allow list: if isSuperAdmin() ||
+        (isAuthenticated() && resource.data.customerUid == request.auth.uid) ||
+        isActiveShopMember(resource.data.shopId);
+      allow create: if isAuthenticated() &&
+        !exists(/databases/$(database)/documents/coupon_redemptions/$(redemptionId)) &&
+        request.resource.data.id == redemptionId &&
+        request.resource.data.customerUid == request.auth.uid &&
+        nonEmptyStr(request.resource.data.offerId, 80) &&
+        nonEmptyStr(request.resource.data.couponCode, 40);
+      allow update, delete: if isPrimarySuperAdmin();
+    }
+
+    match /platform_commissions/{commissionId} {
+      allow get, list: if isSuperAdmin() || (
+        isAuthenticated() &&
+        isShopOwnerMemberRecord(resource.data.shopId)
+      );
+
+      allow create: if isSuperAdmin() || (
+        isActiveShopMember(request.resource.data.shopId) &&
+        !exists(/databases/$(database)/documents/platform_commissions/$(commissionId)) &&
+        request.resource.data.id == commissionId &&
+        commissionId == ('comm_' + request.resource.data.orderId) &&
+        request.resource.data.commissionRate == 0.02 &&
+        request.resource.data.status == 'unpaid' &&
+        isNonNegNum(request.resource.data.discountedClothingSubtotal) &&
+        isNonNegNum(request.resource.data.grossCommissionPkr) &&
+        isNonNegNum(request.resource.data.netCommissionPayablePkr)
+      );
+
+      allow update: if isSuperAdmin() || (
+        isShopOwnerMemberRecord(resource.data.shopId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'payoutId', 'payoutMethod', 'payoutRef', 'payoutProofUrl', 'updatedAtUtc'
+        ]) &&
+        resource.data.status == 'unpaid' &&
+        request.resource.data.status == 'paid_pending_verify' &&
+        request.resource.data.payoutMethod in ['Easypaisa', 'EasyPaisa']
+      ) || (
+        // Proportional refund reversal adjustment when Shop Owner approves return refund
+        isActiveShopMember(resource.data.shopId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'refundedClothingSubtotal', 'refundCommissionAdjustmentPkr', 'netCommissionPayablePkr', 'status', 'updatedAtUtc'
+        ]) &&
+        request.resource.data.netCommissionPayablePkr <= resource.data.netCommissionPayablePkr &&
+        request.resource.data.netCommissionPayablePkr >= 0
+      );
+
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /commission_payouts/{payoutId} {
+      allow get, list: if isSuperAdmin() || (
+        isAuthenticated() &&
+        isShopOwnerMemberRecord(resource.data.shopId)
+      );
+      allow create: if isSuperAdmin() || (
+        isShopOwnerMemberRecord(request.resource.data.shopId) &&
+        request.resource.data.id == payoutId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.method in ['Easypaisa', 'EasyPaisa'] &&
+        request.resource.data.status == 'pending_verification' &&
+        isNonNegNum(request.resource.data.amountPkr)
+      );
+      allow update: if isSuperAdmin();
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    // ── 14. Custom Clothing Requests, Returns/Exchanges, Verified Reviews, Referrals & Customer Profiles ──
+    match /custom_clothing_requests/{requestId} {
+      allow get, list: if isSuperAdmin() ||
+        isActiveShopMember(resource.data.shopId) ||
+        (isAuthenticated() && resource.data.customerUid == request.auth.uid);
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.id == requestId &&
+        request.resource.data.customerUid == request.auth.uid &&
+        request.resource.data.status == 'PENDING_SHOP' &&
+        nonEmptyStr(request.resource.data.title, 180)
+      );
+      allow update: if isSuperAdmin() ||
+        isActiveShopMember(resource.data.shopId) ||
+        (
+          isAuthenticated() &&
+          resource.data.customerUid == request.auth.uid &&
+          request.resource.data.shopId == resource.data.shopId &&
+          request.resource.data.status in ['CUSTOMER_ACCEPTED', 'CUSTOMER_REJECTED', 'CONVERTED_TO_ORDER']
+        );
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /marketplace_returns/{returnId} {
+      allow get, list: if isSuperAdmin() ||
+        isActiveShopMember(resource.data.shopId) ||
+        (isAuthenticated() && resource.data.customerUid == request.auth.uid);
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.id == returnId &&
+        request.resource.data.customerUid == request.auth.uid &&
+        request.resource.data.status == 'REQUESTED' &&
+        nonEmptyStr(request.resource.data.orderId, 80)
+      );
+      allow update: if isSuperAdmin() ||
+        isActiveShopMember(resource.data.shopId) ||
+        (
+          isAuthenticated() &&
+          resource.data.customerUid == request.auth.uid &&
+          resource.data.status == 'MORE_INFO_NEEDED' &&
+          request.resource.data.status == 'REQUESTED'
+        );
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /marketplace_reviews/{reviewId} {
+      allow get, list: if true;
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.id == reviewId &&
+        request.resource.data.customerUid == request.auth.uid &&
+        request.resource.data.verifiedPurchase == true &&
+        request.resource.data.rating >= 1 &&
+        request.resource.data.rating <= 5 &&
+        nonEmptyStr(request.resource.data.orderId, 80) &&
+        exists(/databases/$(database)/documents/marketplace_orders/$(request.resource.data.orderId)) &&
+        get(/databases/$(database)/documents/marketplace_orders/$(request.resource.data.orderId)).data.customerUid == request.auth.uid &&
+        get(/databases/$(database)/documents/marketplace_orders/$(request.resource.data.orderId)).data.status in ['DELIVERED', 'Delivered', 'Completed', 'RETURN_REQUESTED', 'Return Requested', 'RETURNED', 'Returned', 'Refund Pending', 'REFUNDED', 'Refunded']
+      );
+      allow update: if isSuperAdmin() || (
+        isActiveShopMember(resource.data.shopId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['shopReply', 'shopRepliedAtUtc', 'reported', 'reportReason', 'reportedByUid', 'updatedAtUtc'])
+      ) || (
+        isAuthenticated() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reported', 'reportReason', 'reportedByUid', 'updatedAtUtc']) &&
+        request.resource.data.reported == true &&
+        request.resource.data.reportedByUid == request.auth.uid
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    match /shop_referrals/{referralId} {
+      allow get, list: if isSuperAdmin() || (
+        isAuthenticated() && (
+          resource.data.referrerOwnerUid == request.auth.uid ||
+          resource.data.referredOwnerUid == request.auth.uid
+        )
+      );
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        request.resource.data.id == referralId &&
+        request.resource.data.referredOwnerUid == request.auth.uid &&
+        request.resource.data.referrerOwnerUid != request.auth.uid &&
+        request.resource.data.referrerShopId != request.resource.data.referredShopId &&
+        request.resource.data.status == 'registered'
+      );
+      allow update: if isSuperAdmin();
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /customer_profiles/{uid} {
+      allow get, create, update: if isOwnerUid(uid) || isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    // ── 15. Formal Complaint & Dispute Management Tickets ──
+    match /complaints/{complaintId} {
+      allow get, list: if isSuperAdmin() || (
+        isAuthenticated() && resource.data.userId == request.auth.uid
+      );
+      allow create: if isAuthenticated() &&
+        request.resource.data.id == complaintId &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'Pending' &&
+        nonEmptyStr(request.resource.data.ticketNumber, 40) &&
+        nonEmptyStr(request.resource.data.category, 60) &&
+        nonEmptyStr(request.resource.data.description, 2000) &&
+        request.resource.data.evidence is list &&
+        request.resource.data.evidence.size() <= 8;
+      allow update: if isSuperAdmin() || (
+        isAuthenticated() &&
+        resource.data.userId == request.auth.uid &&
+        resource.data.status in ['Information Required', 'Resolved', 'Closed', 'Rejected'] &&
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.ticketNumber == resource.data.ticketNumber &&
+        request.resource.data.decisionHistory == resource.data.decisionHistory &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'responses', 'evidence', 'status', 'reopenCount', 'updatedAtUtc'
+        ]) &&
+        request.resource.data.status == 'Under Review' &&
+        request.resource.data.evidence is list &&
+        request.resource.data.evidence.size() <= 10 &&
+        request.resource.data.responses is list &&
+        request.resource.data.responses.size() == resource.data.responses.size() + 1 &&
+        request.resource.data.responses[resource.data.responses.size()].authorUid == request.auth.uid &&
+        request.resource.data.responses[resource.data.responses.size()].authorRole != 'super_admin'
+      );
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    // ── 16. Universal App Sharing & User-to-User Referral System ──
+    match /user_referral_codes/{code} {
+      allow get: if code.matches('^MC-REF-[A-Z0-9-]{4,24}$') || isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isAuthenticated() &&
+        !exists(/databases/$(database)/documents/user_referral_codes/$(code)) &&
+        request.resource.data.code == code &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.active == true &&
+        nonEmptyStr(request.resource.data.name, 120);
+      allow update: if isSuperAdmin();
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /user_referrals/{referredUid} {
+      allow get: if isSuperAdmin() ||
+        (isAuthenticated() && (
+          referredUid == request.auth.uid ||
+          resource.data.referrerUid == request.auth.uid
+        ));
+      allow list: if isSuperAdmin() || (
+        isAuthenticated() && resource.data.referrerUid == request.auth.uid
+      );
+      allow create: if isAuthenticated() &&
+        !exists(/databases/$(database)/documents/user_referrals/$(referredUid)) &&
+        referredUid == request.auth.uid &&
+        request.resource.data.id == referredUid &&
+        request.resource.data.referredUid == request.auth.uid &&
+        request.resource.data.referrerUid != request.auth.uid &&
+        request.resource.data.status == 'registered' &&
+        nonEmptyStr(request.resource.data.referralCode, 32) &&
+        exists(/databases/$(database)/documents/user_referral_codes/$(request.resource.data.referralCode));
+      allow update: if isSuperAdmin();
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    match /referral_events/{eventId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if (
+        request.resource.data.id == eventId &&
+        nonEmptyStr(request.resource.data.referralCode, 32) &&
+        (
+          (
+            request.resource.data.type == 'click' &&
+            request.resource.data.channel == 'link_visit' &&
+            exists(/databases/$(database)/documents/user_referral_codes/$(request.resource.data.referralCode))
+          ) || (
+            isAuthenticated() &&
+            request.resource.data.type == 'share' &&
+            request.resource.data.referrerUid == request.auth.uid &&
+            request.resource.data.channel in ['whatsapp', 'facebook', 'sms', 'copy', 'native_share']
+          )
+        )
+      );
+      allow update: if false;
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    // ── 17. Public Privacy-Safe Invoice QR Verification Records (Exact-ID Get Only, Zero List, Zero PII) ──
+    match /invoice_verifications/{verificationId} {
+      allow get: if verificationId.matches('^MCV-[A-Z0-9-]{8,44}$') || isSuperAdmin();
+      allow list: if false;
+      allow create: if isSuperAdmin() || (
+        isAuthenticated() &&
+        verificationId.matches('^MCV-[A-Z0-9-]{8,44}$') &&
+        request.resource.data.verificationId == verificationId &&
+        nonEmptyStr(request.resource.data.shopId, 64) &&
+        isActiveShopMember(request.resource.data.shopId) &&
+        request.resource.data.status in ['valid', 'cancelled', 'corrected'] &&
+        !request.resource.data.keys().hasAny([
+          'employeeEmail', 'employeePhone', 'customerPhone', 'customerAddress', 'password', 'token', 'secret'
+        ])
+      );
+      allow update: if isSuperAdmin() || (
+        isAuthenticated() &&
+        verificationId.matches('^MCV-[A-Z0-9-]{8,44}$') &&
+        resource.data.status != 'cancelled' &&
+        request.resource.data.verificationId == resource.data.verificationId &&
+        request.resource.data.shopId == resource.data.shopId &&
+        isShopOwner(resource.data.shopId) &&
+        request.resource.data.status in ['valid', 'cancelled', 'corrected'] &&
+        !request.resource.data.keys().hasAny([
+          'employeeEmail', 'employeePhone', 'customerPhone', 'customerAddress', 'password', 'token', 'secret'
+        ])
+      );
+      allow delete: if isPrimarySuperAdmin();
+    }
+
+    // ── 18. Featured / Pinned Shop History (Primary Super Admin Exclusive, Append-Only) ──
+    match /shop_pin_history/{eventId} {
+      allow get, list: if isPrimarySuperAdmin();
+      allow create: if isPrimarySuperAdmin() &&
+        request.resource.data.id == eventId &&
+        request.resource.data.actorUid == request.auth.uid &&
+        nonEmptyStr(request.resource.data.shopId, 64) &&
+        request.resource.data.action in ['pinned', 'unpinned', 'reordered', 'label_updated'];
+      allow update, delete: if false;
+    }
+
+    // ── 19. Private Feedback & Suggestions (Strictly Sender + Primary Super Admin Only) ──
+    match /private_feedback/{feedbackId} {
+      allow get: if isPrimarySuperAdmin() || (
+        isAuthenticated() && resource.data.senderUid == request.auth.uid
+      );
+      allow list: if isPrimarySuperAdmin() || (
+        isAuthenticated() && resource.data.senderUid == request.auth.uid
+      );
+      allow create: if isAuthenticated() &&
+        request.resource.data.id == feedbackId &&
+        request.resource.data.senderUid == request.auth.uid &&
+        request.resource.data.status == 'New' &&
+        request.resource.data.category in ['feedback', 'feature_request', 'bug_report', 'improvement'] &&
+        nonEmptyStr(request.resource.data.message, 3000) &&
+        (!('photoDataUrl' in request.resource.data) || optStr(request.resource.data.photoDataUrl, 360000));
+      allow update: if isPrimarySuperAdmin() &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.senderUid == resource.data.senderUid &&
+        request.resource.data.status in [
+          'New', 'Under Review', 'Accepted', 'Rejected',
+          'In Progress', 'Implemented', 'Completed', 'Archived'
+        ];
+      allow delete: if isPrimarySuperAdmin();
+    }
+  }
+}

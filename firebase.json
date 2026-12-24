@@ -1,0 +1,23 @@
+{
+  "firestore": {
+    "database": "ai-studio-muzammilcollecti-eb163324-9cd4-4bb1-b754-4e7df4efb36e",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "storage": {
+    "rules": "storage.rules"
+  },
+  "functions": [
+    {
+      "source": "functions",
+      "codebase": "default",
+      "ignore": [
+        "node_modules",
+        ".git",
+        "firebase-debug.log",
+        "firebase-debug.*.log",
+        "*.local"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "MUZAMMIL COLLECTION",
+  "description": "MUZAMMIL COLLECTION — Shop management, inventory, stock collection, and business accounting application. Created by Malik Hassan Ayub.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
