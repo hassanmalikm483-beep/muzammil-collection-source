@@ -14,12 +14,29 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
-      - run: npm install --legacy-peer-deps
-      - run: npm run build
+          java-version: 17
+      - run: npm install
       - run: npx cap sync android
-      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - name: Set app icon
+        run: |
+          pip install Pillow
+          python3 - << 'PY'
+          from PIL import Image
+          import glob, os, shutil
+          f = sorted(glob.glob('IMG-*.jpg'))[-1]
+          im = Image.open(f).convert('RGB')
+          sizes = {'mdpi':48,'hdpi':72,'xhdpi':96,'xxhdpi':144,'xxxhdpi':192}
+          base = 'android/app/src/main/res'
+          for d,s in sizes.items():
+              folder = f'{base}/mipmap-{d}'
+              os.makedirs(folder, exist_ok=True)
+              icon = im.resize((s,s))
+              for name in ['ic_launcher.png','ic_launcher_round.png','ic_launcher_foreground.png']:
+                  icon.save(f'{folder}/{name}')
+          shutil.rmtree(f'{base}/mipmap-anydpi-v26', ignore_errors=True)
+          PY
+      - run: cd android && ./gradlew assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: Muzammil-Collection-APK
-          path: "**/*.apk"
+          name: Musammil-Collection
+          path: android/app/build/outputs/apk/debug/app-debug.apk
