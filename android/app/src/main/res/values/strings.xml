@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Muzammil Collection</string>
+    <string name="title_activity_main">Muzammil Collection</string>
+    <string name="package_name">com.muzammil.collection</string>
+    <string name="custom_url_scheme">com.muzammil.collection</string>
+</resources>
