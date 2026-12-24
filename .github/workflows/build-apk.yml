@@ -14,8 +14,8 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
-      - run: npm install
+          java-version: 21
+      - run: npm install --legacy-peer-deps
       - run: npx cap sync android
       - name: Set app icon
         run: |
